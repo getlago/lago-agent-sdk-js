@@ -1,4 +1,5 @@
 /** Anthropic wrapper tests — fake client, no live API. */
+import Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it } from "vitest";
 
 import { LagoSDK } from "../../src/index.js";
@@ -420,5 +421,77 @@ describe("Anthropic wrapper — withResponse()", () => {
     expect(received.length).toBeGreaterThan(2);
     expect(received.every((e) => e.external_subscription_id === "sub_per_call")).toBe(true);
     expect(received.every((e) => e.properties.feature === "X")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------
+// messages.stream() against the real MessageStream. The fakes above expose only
+// `finalMessage()`; the real helper also fires a 'finalMessage' event for the same
+// message, and the wrapper listens to both.
+// ---------------------------------------------------------------------
+describe("messages.stream() on the real Anthropic client", () => {
+  const sse = [
+    {
+      type: "message_start",
+      message: {
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: RESOLVED_STREAM_MODEL,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 1 },
+      },
+    },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 11 },
+    },
+    { type: "message_stop" },
+  ]
+    .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+    .join("");
+
+  const consume: Record<string, (stream: any) => Promise<unknown>> = {
+    "finalMessage()": (s) => s.finalMessage(),
+    "finalMessage() twice": async (s) => {
+      await s.finalMessage();
+      await s.finalMessage();
+    },
+    "for await, then finalMessage()": async (s) => {
+      for await (const _ of s);
+      await s.finalMessage();
+    },
+    "for await only": async (s) => {
+      for await (const _ of s);
+    },
+  };
+
+  it.each(Object.keys(consume))("bills once: %s", async (shape) => {
+    const { sdk, received } = newSdk();
+    const client = sdk.wrap(
+      new Anthropic({
+        apiKey: "x",
+        fetch: async () => new Response(sse, { headers: { "content-type": "text/event-stream" } }),
+      }),
+    );
+    await consume[shape](
+      client.messages.stream({
+        model: "claude-sonnet-4-6",
+        max_tokens: 20,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    expect(await sdk.flush(2000)).toBe(true);
+    await sdk.shutdown(1000);
+    expect(received.map((e) => [e.code, String(e.properties.value)])).toEqual([
+      ["llm_input_tokens", "5"],
+      ["llm_output_tokens", "11"],
+    ]);
   });
 });
