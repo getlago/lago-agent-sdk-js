@@ -269,21 +269,30 @@ export function wrapAnthropicClient<T extends AnthropicLike>(
         on?: (event: string, cb: (...a: unknown[]) => void) => void;
       };
 
-      // Attach a one-shot listener on the 'finalMessage' event if available;
+      // ONE emit per call. The real MessageStream fires its 'finalMessage' event AND
+      // resolves finalMessage() for the same message, so both hooks below run for one call.
+      let emitted = false;
+      const emitOnce = (final: unknown) => {
+        if (emitted) return;
+        emitted = true;
+        emitFrom(final, modelId, emitOpts);
+      };
+
+      // Attach a listener on the 'finalMessage' event if available;
       // also monkey-patch finalMessage() to capture on first call.
       if (inner && typeof inner === "object") {
         const origFinal = inner.finalMessage?.bind(inner);
         if (origFinal) {
           inner.finalMessage = async () => {
             const final = await origFinal();
-            emitFrom(final, modelId, emitOpts);
+            emitOnce(final);
             return final;
           };
         }
         // Fallback: 'finalMessage' event fires when the stream completes.
         try {
           inner.on?.("finalMessage", (final: unknown) => {
-            emitFrom(final, modelId, emitOpts);
+            emitOnce(final);
           });
         } catch {
           /* SDK version may not expose .on — ignore */
